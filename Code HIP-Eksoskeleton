@@ -1,0 +1,862 @@
+/*
+ * KODE PENGAMBILAN DATA CLOSED-LOOP (LOGIKA BARU: MIT MODE + KOREKSI ESP32)
+ * + FITUR KALIBRASI MANUAL RUANG GERAK (DUAL MOTOR) + KUNCI ORIGIN INDEPENDEN + SEKAT CSV
+ * + VERSI TANPA CONSTRAIN PID & TORSI (UNLIMITED)
+ * + FIX KINEMATIC MIRRORING (MINUS DI TARGET VELOCITY KIRI AGAR TIDAK SILANG)
+ * + TAMBAHAN MODE LATIHAN (FLEKSI <-> ORIGIN SINKRON) BEBAS KUNCI OTOMATIS KIRI
+ * + KONTROL VIA BLUETOOTH CLASSIC (hip-picobot-v1) & INDIKATOR LED RGB
+ * + VARIABEL TUNING MIT MODE HARDWARE
+ * Hardware: ESP32 + 2 Motor CAN (ID 0x01 & 0x02) Daisy Chain + 4 Sensor FSR
+ */
+
+#include <Arduino.h>
+#include <ACAN_ESP32.h>
+#include <ctype.h>
+#include <math.h>
+#include "BluetoothSerial.h"
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error Bluetooth is not enabled! Please run `make menuconfig` to and enable it
+#endif
+
+BluetoothSerial SerialBT;
+
+// --- PENGATURAN PIN RGB LED ---
+#define LED_BUILTIN 2 
+#define LED_R_PIN 25 
+#define LED_G_PIN 26 
+#define LED_B_PIN 27 
+
+// --- ID MOTOR ---
+#define MOTOR_ID_1 0x01  // KANAN
+#define MOTOR_ID_2 0x02  // KIRI
+
+// --- PIN & THRESHOLD FSR ---
+#define FSR_LEFT_FRONT_PIN  34 
+#define FSR_LEFT_BACK_PIN   35
+#define FSR_RIGHT_FRONT_PIN 39 
+#define FSR_RIGHT_BACK_PIN  36 
+
+const int FSR_NUM_READINGS = 10;
+const int FSR_THRESHOLD_ON  = 1700;
+const int FSR_THRESHOLD_OFF = 1500;
+
+#define PHASE_AWAL_MENAPAK 1
+#define PHASE_MENAPAK_PENUH 2
+#define PHASE_PRA_AYUNAN 3
+#define PHASE_AYUNAN 4
+
+bool isLeftFrontPressed  = false;
+bool isLeftBackPressed   = false;
+bool isRightFrontPressed = false;
+bool isRightBackPressed  = false;
+
+int adc_left_front = 0;
+int adc_left_back = 0;
+int adc_right_front = 0;
+int adc_right_back = 0;
+
+int currentPhaseLeft  = PHASE_AYUNAN;
+int prevPhaseLeft     = -1;
+int currentPhaseRight = PHASE_AYUNAN;
+int prevPhaseRight    = -1;
+
+// --- LIMIT MOTOR (Standard MIT) ---
+#define P_MIN -12.5f
+#define P_MAX 12.5f
+#define V_MIN -65.0f
+#define V_MAX 65.0f
+#define KP_MIN 0.0f
+#define KP_MAX 500.0f
+#define KD_MIN 0.0f
+#define KD_MAX 5.0f
+#define T_MIN -100.0f
+#define T_MAX 100.0f
+
+// Variabel Komunikasi CAN Motor 1 & 2
+float p_out1=0, v_out1=0, t_out1=0; 
+float p_out2=0, v_out2=0, t_out2=0; 
+
+// =======================================================
+// >>> VARIABEL KALIBRASI & RUANG GERAK <<<
+// =======================================================
+bool status_kalibrasi = false; 
+bool mode_kalibrasi = false;   
+bool o_set = false;
+bool f_set = false;
+bool e_set = false;
+
+float offset_posisi1 = 0.0f;   
+float offset_posisi2 = 0.0f;   
+float posisi_aktual1 = 0.0f;
+float posisi_aktual2 = 0.0f;
+
+float BATAS_ATAS_KANAN = 0.0f;   
+float BATAS_BAWAH_KANAN = 0.0f;
+float BATAS_ATAS_KIRI = 0.0f;   
+float BATAS_BAWAH_KIRI = 0.0f; 
+
+// VARIABEL MEMORI KHUSUS LATIHAN AGAR TIDAK KENA EFEK SORTING KINEMATIC MIRRORING
+float FLEKSI_KANAN = 0.0f;
+float FLEKSI_KIRI = 0.0f;
+
+unsigned long last_print_kalibrasi = 0;
+
+// --- INPUT KECEPATAN (GAIT FASE) ---
+float KECEPATAN_MODE_1 = -1.1553f;  
+float KECEPATAN_MODE_2 = -0.6259f; 
+float KECEPATAN_MODE_3 = 0.7132f; 
+float KECEPATAN_MODE_4 = 0.9824f; 
+
+bool limit_tercapai_kanan = false;
+bool limit_tercapai_kiri = false;
+float target_posisi_kunci_kanan = 0.0f; 
+float target_posisi_kunci_kiri = 0.0f; 
+
+// --- VARIABEL STATE MACHINE (JALAN) ---
+bool mode_jalan = false; 
+bool motor_aktif = false;
+int status_jalan = 0; 
+unsigned long timer_countdown = 0;
+unsigned long waktu_masuk_mode = 0; // TIMER PENGAMAN LEMAS AWAL
+int hitung_mundur_terakhir = 3;
+
+bool origin_kanan_tercapai = false;
+bool origin_kiri_tercapai = false;
+
+// =======================================================
+// >>> VARIABEL MODE LATIHAN <<<
+// =======================================================
+bool mode_latihan = false;
+int status_latihan = 0;
+bool fleksi_kanan_tercapai = false;
+bool fleksi_kiri_tercapai = false;
+
+unsigned long WAKTU_GERAK_LATIHAN = 6000;
+unsigned long WAKTU_JEDA_LATIHAN = 6000;
+
+enum LatihanSubState {
+  LATIHAN_MOVE_TO_ORIGIN,
+  LATIHAN_PAUSE_ORIGIN,
+  LATIHAN_MOVE_TO_FLEKSI,
+  LATIHAN_PAUSE_FLEKSI
+};
+LatihanSubState state_gerak_latihan = LATIHAN_MOVE_TO_ORIGIN;
+unsigned long sub_state_start_time = 0;
+
+float start_pos_kanan = 0.0f;
+float start_pos_kiri = 0.0f;
+float target_pos_latihan_kanan = 0.0f;
+float target_pos_latihan_kiri = 0.0f;
+
+// --- TUNING PID KOREKSI (Full Software ESP32) ---
+float Kp_vel = 1.2532f, Ki_vel = 58.4529f, Kd_vel = 0.0067f;
+float Kp_pos = 6.2582f, Ki_pos = 201.4880f, Kd_pos = 0.0486f;  
+
+// =======================================================
+// >>> TUNING HARDWARE MIT MODE (EDIT DI SINI) <<<
+// =======================================================
+// Untuk menahan posisi (Saat Kunci Origin, Fleksi, Limit)
+float Kp_mit_pos = 40.0f; 
+float Kd_mit_pos = 1.0f;  
+
+// Untuk bergerak dinamis (Saat Normal Jalan target Velocity)
+float Kp_mit_vel = 0.0f;  
+float Kd_mit_vel = 2.0f;  
+// =======================================================
+
+float error1 = 0.0f, integral_err1 = 0.0f, prev_error1 = 0.0f;
+float error2 = 0.0f, integral_err2 = 0.0f, prev_error2 = 0.0f;
+float target_aktif_kanan = 0.0f; 
+float target_aktif_kiri = 0.0f; 
+
+unsigned long last_time = 0;
+unsigned long start_time = 0;
+float dt = 0.01f; 
+
+// Prototipe Fungsi
+void pack_cmd(int id, float p, float v, float kp, float kd, float t);
+void unpack_reply(const CANMessage &inMessage);
+void EnterMotorMode();
+void ExitMotorMode();
+unsigned int float_to_uint(float x, float x_min, float x_max, int bits);
+float uint_to_float(unsigned int x_int, float x_min, float x_max, int bits);
+void setLEDColor(int r, int g, int b);
+
+// ===============================
+// FUNGSI LED RGB
+// ===============================
+void setLEDColor(int r, int g, int b) {
+  digitalWrite(LED_R_PIN, r);
+  digitalWrite(LED_G_PIN, g);
+  digitalWrite(LED_B_PIN, b);
+}
+
+// ===============================
+// FUNGSI BACA FSR
+// ===============================
+bool readFSR_fast(int pin, bool prevPressedState, int &rawADC_val) {
+  long total = 0;
+  for (int i = 0; i < FSR_NUM_READINGS; i++) {
+    total += analogRead(pin);
+  }
+  rawADC_val = total / FSR_NUM_READINGS;
+  
+  bool pressed = prevPressedState;
+  if (rawADC_val > FSR_THRESHOLD_ON) pressed = true;
+  else if (rawADC_val < FSR_THRESHOLD_OFF) pressed = false;
+  
+  return pressed;
+}
+
+int determinePhase(bool frontPressed, bool backPressed) {
+  if (!frontPressed && backPressed) return PHASE_AWAL_MENAPAK;
+  else if (frontPressed && backPressed) return PHASE_MENAPAK_PENUH;
+  else if (frontPressed && !backPressed) return PHASE_PRA_AYUNAN;
+  else return PHASE_AYUNAN;
+}
+
+void setup() {
+  Serial.begin(115200);
+  SerialBT.begin("hip-picobot-v1");
+  Serial.println("\nBluetooth 'hip-picobot-v1' siap dipasangkan!");
+
+  analogReadResolution(12);
+
+  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(LED_R_PIN, OUTPUT);
+  pinMode(LED_G_PIN, OUTPUT);
+  pinMode(LED_B_PIN, OUTPUT);
+  
+  pinMode(FSR_LEFT_FRONT_PIN, INPUT);
+  pinMode(FSR_LEFT_BACK_PIN, INPUT);
+  pinMode(FSR_RIGHT_FRONT_PIN, INPUT);
+  pinMode(FSR_RIGHT_BACK_PIN, INPUT);
+
+  setLEDColor(1, 0, 0); // Merah saat Idle
+
+  ACAN_ESP32_Settings settings(1000 * 1000, 10); 
+  if (ACAN_ESP32::can.begin(settings) == 0) {
+    Serial.println("CAN Bus OK!");
+  } else {
+    while(1);
+  }
+}
+
+void loop() {
+  CANMessage rx_frame;
+  while (ACAN_ESP32::can.receive(rx_frame)) {
+    unpack_reply(rx_frame);
+  }
+
+  // ==================================================
+  // BACA INPUT BLUETOOTH / SERIAL
+  // ==================================================
+  int cmd = -1;
+  if (SerialBT.available() > 0) cmd = SerialBT.read();
+  else if (Serial.available() > 0) cmd = Serial.read();
+
+  if (cmd != -1) {
+    // Bersihkan buffer
+    while (SerialBT.available() && (SerialBT.peek() == '\n' || SerialBT.peek() == '\r')) SerialBT.read();
+    while (Serial.available() && (Serial.peek() == '\n' || Serial.peek() == '\r')) Serial.read();
+
+    if (mode_kalibrasi) {
+      if (cmd == 57) { // ASCII 57 = '9' (Set Origin)
+        offset_posisi1 = p_out1; 
+        offset_posisi2 = p_out2;
+        o_set = true;
+        SerialBT.println("\n[V] Origin diset untuk KEDUA kaki!"); 
+        Serial.println("\n[V] Origin diset!"); 
+      } 
+      else if (cmd == 52) { // ASCII 52 = '4' (Set Dorsi/Fleksi)
+        if (!o_set) {
+          SerialBT.println("\n[!] Gagal: Set Origin (9) terlebih dahulu!");
+        } else {
+          BATAS_ATAS_KANAN = p_out1 - offset_posisi1; 
+          BATAS_ATAS_KIRI = p_out2 - offset_posisi2; 
+          FLEKSI_KANAN = BATAS_ATAS_KANAN; 
+          FLEKSI_KIRI = BATAS_ATAS_KIRI;   
+          f_set = true;
+          SerialBT.println("\n[V] Fleksi diset!");
+          Serial.println("\n[V] Fleksi diset!");
+        }
+      } 
+      else if (cmd == 53) { // ASCII 53 = '5' (Set Plantar/Ekstensi)
+        if (!o_set) {
+          SerialBT.println("\n[!] Gagal: Set Origin (9) terlebih dahulu!");
+        } else {
+          BATAS_BAWAH_KANAN = p_out1 - offset_posisi1; 
+          BATAS_BAWAH_KIRI = p_out2 - offset_posisi2; 
+          e_set = true;
+          SerialBT.println("\n[V] Ekstensi diset!");
+          Serial.println("\n[V] Ekstensi diset!");
+        }
+      } 
+      else if (cmd == 48) { // ASCII 48 = '0' (Standby / Save)
+        if (f_set && e_set) {
+          // SORTING OTOMATIS BATAS LIMIT AGAR TIDAK ERROR DI MODE JALAN
+          float temp_atas_kanan = max(BATAS_ATAS_KANAN, BATAS_BAWAH_KANAN);
+          float temp_bawah_kanan = min(BATAS_ATAS_KANAN, BATAS_BAWAH_KANAN);
+          BATAS_ATAS_KANAN = temp_atas_kanan;
+          BATAS_BAWAH_KANAN = temp_bawah_kanan;
+
+          float temp_atas_kiri = max(BATAS_ATAS_KIRI, BATAS_BAWAH_KIRI);
+          float temp_bawah_kiri = min(BATAS_ATAS_KIRI, BATAS_BAWAH_KIRI);
+          BATAS_ATAS_KIRI = temp_atas_kiri;
+          BATAS_BAWAH_KIRI = temp_bawah_kiri;
+        }
+
+        // Cek apakah ketiganya sudah pernah diset
+        if (o_set && f_set && e_set) {
+          status_kalibrasi = true;
+        }
+
+        mode_kalibrasi = false;
+        ExitMotorMode(); 
+        SerialBT.println("\n[V] KALIBRASI DISIMPAN & STANDBY!");
+        Serial.println("\n[V] KALIBRASI DISIMPAN & STANDBY!");
+      }
+    } 
+    else {
+      if (cmd == 48) { // ASCII 48 = '0' (Emergency Stop / Standby)
+        mode_jalan = false; mode_latihan = false; motor_aktif = false; 
+        status_jalan = 0; status_latihan = 0;
+        
+        // --- RESET MEMORI FLAG & PID ---
+        limit_tercapai_kanan = false; limit_tercapai_kiri = false;
+        prevPhaseRight = -1; prevPhaseLeft = -1;
+        integral_err1 = 0; prev_error1 = 0;
+        integral_err2 = 0; prev_error2 = 0;
+
+        ExitMotorMode(); 
+        SerialBT.println("\n>>> [STANDBY] Proses Dihentikan.");
+        Serial.println("\n>>> [STANDBY] Proses Dihentikan.");
+      } 
+      else if (cmd == 49) { // ASCII 49 = '1' (Masuk Mode Kalibrasi)
+        mode_kalibrasi = true;
+        EnterMotorMode(); 
+        SerialBT.println("\n>>> MEMASUKI MODE KALIBRASI <<<");
+        Serial.println("\n>>> MEMASUKI MODE KALIBRASI <<<");
+      }
+      else if (cmd == 50 || cmd == 97) { // ASCII 50 = '2' atau 97 = 'a' (Masuk Mode Jalan)
+        if (!status_kalibrasi) {
+          SerialBT.println("\n[!] ERROR: ALAT BELUM LENGKAP DIKALIBRASI!");
+        } else {
+          mode_jalan = true; mode_latihan = false;
+          status_jalan = 1; 
+          origin_kanan_tercapai = false; origin_kiri_tercapai = false; 
+
+          // Pastikan flag memori bersih
+          limit_tercapai_kanan = false; limit_tercapai_kiri = false;
+          prevPhaseRight = -1; prevPhaseLeft = -1;
+
+          if (!motor_aktif) { 
+            EnterMotorMode(); 
+            motor_aktif = true; 
+          }
+          
+          waktu_masuk_mode = millis(); // Mulai timer LEMAS
+          SerialBT.println("\n--- MODE JALAN (Tunggu FSR) ---");
+          Serial.println("\n--- MODE JALAN (Tunggu FSR) ---");
+        }
+      }
+      else if (cmd == 51) { // ASCII 51 = '3' (Masuk Mode Latihan)
+        if (!status_kalibrasi) {
+          SerialBT.println("\n[!] ERROR: ALAT BELUM LENGKAP DIKALIBRASI!");
+        } else {
+          mode_latihan = true; mode_jalan = false;
+          status_latihan = 1; 
+          fleksi_kanan_tercapai = false; fleksi_kiri_tercapai = false; 
+
+          if (!motor_aktif) { 
+            EnterMotorMode(); 
+            motor_aktif = true; 
+          }
+          
+          waktu_masuk_mode = millis(); // Mulai timer LEMAS
+          SerialBT.println("\n--- MODE LATIHAN (Tunggu Kunci) ---");
+          Serial.println("\n--- MODE LATIHAN (Tunggu Kunci) ---");
+        }
+      }
+    }
+  }
+
+  // UPDATE STATUS LED RGB
+  if (mode_kalibrasi) setLEDColor(0, 0, 1); // BIRU (Kalibrasi)
+  else if (mode_jalan || mode_latihan) {
+    if (status_jalan == 1 || status_latihan == 1) setLEDColor(0, 1, 1); // CYAN (Nunggu Posisi / Kunci)
+    else if (mode_jalan) setLEDColor(1, 1, 0); // KUNING (Jalan)
+    else if (mode_latihan) setLEDColor(0, 1, 0); // HIJAU (Latihan)
+  } 
+  else setLEDColor(1, 0, 0); // MERAH (Standby / Idle)
+
+  // LOOP KONTROL 10ms
+  if (millis() - last_time >= 10) {
+    last_time = millis();
+    
+    posisi_aktual1 = p_out1 - offset_posisi1;
+    posisi_aktual2 = p_out2 - offset_posisi2;
+
+    // --- LOGIKA MODE KALIBRASI ---
+    if (mode_kalibrasi) {
+      pack_cmd(MOTOR_ID_1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+      delay(1);
+      pack_cmd(MOTOR_ID_2, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+      if (millis() - last_print_kalibrasi >= 1000) {
+        last_print_kalibrasi = millis();
+        // Serial monitor untuk debug kalibrasi
+        Serial.printf(">> Posisi | Kanan: %.3f rad | Kiri: %.3f rad\n", p_out1, p_out2);
+      }
+    }
+
+    // ==============================================================
+    // >>> LOGIKA KONTROL UTAMA: MODE LATIHAN <<<
+    // ==============================================================
+    else if (motor_aktif && mode_latihan) {
+
+      // SEQUENCE 1: TUNGGU ALAT DIGERAKKAN KE FLEKSI MANUAL
+      if (status_latihan == 1) {
+        
+        // Logika Pintar: Tahan selama 500ms agar motor membuang data sampah & pure lemas
+        if (millis() - waktu_masuk_mode > 500) {
+          if (!fleksi_kanan_tercapai && (fabs(posisi_aktual1 - FLEKSI_KANAN) <= 0.15f)) {
+            fleksi_kanan_tercapai = true;
+            integral_err1 = 0; prev_error1 = 0;
+          }
+
+          if (!fleksi_kiri_tercapai && (fabs(posisi_aktual2 - FLEKSI_KIRI) <= 0.15f)) {
+            fleksi_kiri_tercapai = true;
+            integral_err2 = 0; prev_error2 = 0;
+          }
+        }
+
+        if (fleksi_kanan_tercapai) {
+          error1 = FLEKSI_KANAN - posisi_aktual1; 
+          integral_err1 += (error1 * dt); 
+          float torsi_koreksi1 = (Kp_pos * error1) + (Ki_pos * integral_err1) + (Kd_pos * ((error1 - prev_error1) / dt));
+          prev_error1 = error1;
+          pack_cmd(MOTOR_ID_1, FLEKSI_KANAN + offset_posisi1, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi1);
+        } else {
+          // Posisi Lemas untuk menguras data nyangkut dan update posisi
+          pack_cmd(MOTOR_ID_1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        delay(1);
+
+        if (fleksi_kiri_tercapai) {
+          error2 = FLEKSI_KIRI - posisi_aktual2; 
+          integral_err2 += (error2 * dt); 
+          float torsi_koreksi2 = (Kp_pos * error2) + (Ki_pos * integral_err2) + (Kd_pos * ((error2 - prev_error2) / dt));
+          prev_error2 = error2;
+          pack_cmd(MOTOR_ID_2, FLEKSI_KIRI + offset_posisi2, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi2);
+        } else {
+          // Posisi Lemas untuk menguras data nyangkut dan update posisi
+          pack_cmd(MOTOR_ID_2, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        if (fleksi_kanan_tercapai && fleksi_kiri_tercapai) {
+          status_latihan = 2; 
+          timer_countdown = millis();
+          hitung_mundur_terakhir = 3;
+          SerialBT.println("\n[V] MENGUNCI DI FLEKSI!");
+        }
+      }
+
+      // SEQUENCE 2: HITUNG MUNDUR 3 DETIK 
+      else if (status_latihan == 2) {
+        error1 = FLEKSI_KANAN - posisi_aktual1; 
+        integral_err1 += (error1 * dt); 
+        float torsi_koreksi1 = (Kp_pos * error1) + (Ki_pos * integral_err1) + (Kd_pos * ((error1 - prev_error1) / dt));
+        prev_error1 = error1;
+        pack_cmd(MOTOR_ID_1, FLEKSI_KANAN + offset_posisi1, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi1);
+
+        delay(1); 
+
+        error2 = FLEKSI_KIRI - posisi_aktual2; 
+        integral_err2 += (error2 * dt); 
+        float torsi_koreksi2 = (Kp_pos * error2) + (Ki_pos * integral_err2) + (Kd_pos * ((error2 - prev_error2) / dt));
+        prev_error2 = error2;
+        pack_cmd(MOTOR_ID_2, FLEKSI_KIRI + offset_posisi2, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi2);
+
+        int sisa = 3 - ((millis() - timer_countdown) / 1000);
+        if (sisa != hitung_mundur_terakhir) {
+          if(sisa > 0) SerialBT.println(sisa);
+          hitung_mundur_terakhir = sisa;
+        }
+        if (millis() - timer_countdown >= 3000) {
+          status_latihan = 3; 
+          start_time = millis(); 
+          sub_state_start_time = millis();
+          
+          start_pos_kanan = FLEKSI_KANAN;
+          start_pos_kiri = FLEKSI_KIRI;
+          state_gerak_latihan = LATIHAN_MOVE_TO_ORIGIN;
+          
+          integral_err1 = 0; prev_error1 = 0;
+          integral_err2 = 0; prev_error2 = 0;
+          
+          Serial.println("Waktu,TargetPos_R,PosisiAktual_R,Vel_R,Torsi_R,SEKAT,TargetPos_L,PosisiAktual_L,Vel_L,Torsi_L");
+        }
+      }
+
+      // SEQUENCE 3: NORMAL LATIHAN 
+      else if (status_latihan == 3) {
+        unsigned long current_millis = millis();
+        unsigned long elapsed = current_millis - sub_state_start_time;
+
+        switch (state_gerak_latihan) {
+          case LATIHAN_MOVE_TO_ORIGIN:
+            if (elapsed < WAKTU_GERAK_LATIHAN) {
+              float progress = (float)elapsed / WAKTU_GERAK_LATIHAN;
+              target_pos_latihan_kanan = start_pos_kanan + ((0.0f - start_pos_kanan) * progress);
+              target_pos_latihan_kiri = start_pos_kiri + ((0.0f - start_pos_kiri) * progress);
+            } else {
+              target_pos_latihan_kanan = 0.0f; 
+              target_pos_latihan_kiri = 0.0f;
+              state_gerak_latihan = LATIHAN_PAUSE_ORIGIN;
+              sub_state_start_time = current_millis;
+            }
+            break;
+
+          case LATIHAN_PAUSE_ORIGIN:
+            target_pos_latihan_kanan = 0.0f; 
+            target_pos_latihan_kiri = 0.0f;
+            if (elapsed >= WAKTU_JEDA_LATIHAN) {
+              start_pos_kanan = 0.0f; 
+              start_pos_kiri = 0.0f;
+              state_gerak_latihan = LATIHAN_MOVE_TO_FLEKSI;
+              sub_state_start_time = current_millis;
+            }
+            break;
+
+          case LATIHAN_MOVE_TO_FLEKSI:
+            if (elapsed < WAKTU_GERAK_LATIHAN) {
+              float progress = (float)elapsed / WAKTU_GERAK_LATIHAN;
+              target_pos_latihan_kanan = start_pos_kanan + ((FLEKSI_KANAN - start_pos_kanan) * progress);
+              target_pos_latihan_kiri = start_pos_kiri + ((FLEKSI_KIRI - start_pos_kiri) * progress);
+            } else {
+              target_pos_latihan_kanan = FLEKSI_KANAN; 
+              target_pos_latihan_kiri = FLEKSI_KIRI;
+              state_gerak_latihan = LATIHAN_PAUSE_FLEKSI;
+              sub_state_start_time = current_millis;
+            }
+            break;
+
+          case LATIHAN_PAUSE_FLEKSI:
+            target_pos_latihan_kanan = FLEKSI_KANAN; 
+            target_pos_latihan_kiri = FLEKSI_KIRI;
+            if (elapsed >= WAKTU_JEDA_LATIHAN) {
+              start_pos_kanan = FLEKSI_KANAN; 
+              start_pos_kiri = FLEKSI_KIRI;
+              state_gerak_latihan = LATIHAN_MOVE_TO_ORIGIN;
+              sub_state_start_time = current_millis;
+            }
+            break;
+        }
+
+        error1 = target_pos_latihan_kanan - posisi_aktual1;
+        integral_err1 += (error1 * dt); 
+        float torsi1 = (Kp_pos * error1) + (Ki_pos * integral_err1) + (Kd_pos * ((error1 - prev_error1) / dt));
+        prev_error1 = error1;
+        pack_cmd(MOTOR_ID_1, target_pos_latihan_kanan + offset_posisi1, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi1);
+
+        delay(1); 
+
+        error2 = target_pos_latihan_kiri - posisi_aktual2;
+        integral_err2 += (error2 * dt); 
+        float torsi2 = (Kp_pos * error2) + (Ki_pos * integral_err2) + (Kd_pos * ((error2 - prev_error2) / dt));
+        prev_error2 = error2;
+        pack_cmd(MOTOR_ID_2, target_pos_latihan_kiri + offset_posisi2, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi2);
+
+        float t_csv = (millis() - start_time) / 1000.0f;
+
+        Serial.print(t_csv, 3); Serial.print(",");
+        Serial.print(target_pos_latihan_kanan, 3); Serial.print(",");
+        Serial.print(posisi_aktual1, 3); Serial.print(",");
+        Serial.print(v_out1, 3); Serial.print(",");
+        Serial.print(t_out1, 3); Serial.print(",");
+        Serial.print("|"); Serial.print(","); 
+        Serial.print(target_pos_latihan_kiri, 3); Serial.print(",");
+        Serial.print(posisi_aktual2, 3); Serial.print(",");
+        Serial.print(v_out2, 3); Serial.print(",");
+        Serial.println(t_out2, 3); 
+      }
+    }
+
+    // ==============================================================
+    // >>> LOGIKA KONTROL UTAMA: MODE JALAN <<<
+    // ==============================================================
+    else if (motor_aktif && mode_jalan) {
+      
+      // SEQUENCE 1: TUNGGU ALAT DIGERAKKAN KE ORIGIN MANUAL 
+      if (status_jalan == 1) {
+
+        // Logika Pintar: Tahan selama 500ms agar motor membuang data sampah & pure lemas
+        if (millis() - waktu_masuk_mode > 500) {
+          if (!origin_kanan_tercapai && (posisi_aktual1 >= -0.15f && posisi_aktual1 <= 0.15f)) {
+            origin_kanan_tercapai = true;
+            integral_err1 = 0; prev_error1 = 0;
+          }
+          if (!origin_kiri_tercapai && (posisi_aktual2 >= -0.15f && posisi_aktual2 <= 0.15f)) {
+            origin_kiri_tercapai = true;
+            integral_err2 = 0; prev_error2 = 0;
+          }
+        }
+
+        if (origin_kanan_tercapai) {
+          error1 = 0.0f - posisi_aktual1; 
+          integral_err1 += (error1 * dt); 
+          float torsi_koreksi1 = (Kp_pos * error1) + (Ki_pos * integral_err1) + (Kd_pos * ((error1 - prev_error1) / dt));
+          prev_error1 = error1;
+          pack_cmd(MOTOR_ID_1, offset_posisi1, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi1);
+        } else {
+          // Posisi Lemas untuk menguras data nyangkut dan update posisi
+          pack_cmd(MOTOR_ID_1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        delay(1);
+
+        if (origin_kiri_tercapai) {
+          error2 = 0.0f - posisi_aktual2; 
+          integral_err2 += (error2 * dt); 
+          float torsi_koreksi2 = (Kp_pos * error2) + (Ki_pos * integral_err2) + (Kd_pos * ((error2 - prev_error2) / dt));
+          prev_error2 = error2;
+          pack_cmd(MOTOR_ID_2, offset_posisi2, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi2);
+        } else {
+          // Posisi Lemas untuk menguras data nyangkut dan update posisi
+          pack_cmd(MOTOR_ID_2, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        if (origin_kanan_tercapai && origin_kiri_tercapai) {
+          status_jalan = 2; 
+          timer_countdown = millis();
+          hitung_mundur_terakhir = 3;
+          SerialBT.println("\n[V] MENGUNCI DI ORIGIN!");
+        }
+      }
+
+      // SEQUENCE 2: HITUNG MUNDUR 3 DETIK
+      else if (status_jalan == 2) {
+        error1 = 0.0f - posisi_aktual1; 
+        integral_err1 += (error1 * dt); 
+        float torsi_koreksi1 = (Kp_pos * error1) + (Ki_pos * integral_err1) + (Kd_pos * ((error1 - prev_error1) / dt));
+        prev_error1 = error1;
+        pack_cmd(MOTOR_ID_1, offset_posisi1, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi1);
+
+        delay(1); 
+
+        error2 = 0.0f - posisi_aktual2; 
+        integral_err2 += (error2 * dt); 
+        float torsi_koreksi2 = (Kp_pos * error2) + (Ki_pos * integral_err2) + (Kd_pos * ((error2 - prev_error2) / dt));
+        prev_error2 = error2;
+        pack_cmd(MOTOR_ID_2, offset_posisi2, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi_koreksi2);
+
+        int sisa = 3 - ((millis() - timer_countdown) / 1000);
+        if (sisa != hitung_mundur_terakhir) {
+          if(sisa > 0) SerialBT.println(sisa);
+          hitung_mundur_terakhir = sisa;
+        }
+        if (millis() - timer_countdown >= 3000) {
+          status_jalan = 3; start_time = millis(); 
+          integral_err1 = 0; prev_error1 = 0;
+          integral_err2 = 0; prev_error2 = 0;
+          Serial.println("Waktu,Vin_R,Vout_R,Pin_R,Pout_R,Mode_R,Tout_R,ADC_FSR_Depan_R,ADC_FSR_Blkg_R,Logika_Depan_R,Logika_Blkg_R,Fase_R,SEKAT,Vin_L,Vout_L,Pin_L,Pout_L,Mode_L,Tout_L,ADC_FSR_Depan_L,ADC_FSR_Blkg_L,Logika_Depan_L,Logika_Blkg_L,Fase_L");
+        }
+      }
+
+      // SEQUENCE 3: NORMAL JALAN
+      else if (status_jalan == 3) {
+        isLeftFrontPressed  = readFSR_fast(FSR_LEFT_FRONT_PIN, isLeftFrontPressed, adc_left_front);
+        isLeftBackPressed   = readFSR_fast(FSR_LEFT_BACK_PIN, isLeftBackPressed, adc_left_back);
+        isRightFrontPressed = readFSR_fast(FSR_RIGHT_FRONT_PIN, isRightFrontPressed, adc_right_front);
+        isRightBackPressed  = readFSR_fast(FSR_RIGHT_BACK_PIN, isRightBackPressed, adc_right_back);
+
+        currentPhaseLeft  = determinePhase(isLeftFrontPressed, isLeftBackPressed);
+        currentPhaseRight = determinePhase(isRightFrontPressed, isRightBackPressed);
+
+        if (currentPhaseRight != prevPhaseRight) {
+          prevPhaseRight = currentPhaseRight;
+          limit_tercapai_kanan = false; 
+          integral_err1 = 0; prev_error1 = 0;
+          if (currentPhaseRight == 1) target_aktif_kanan = KECEPATAN_MODE_1;
+          else if (currentPhaseRight == 2) target_aktif_kanan = KECEPATAN_MODE_2;
+          else if (currentPhaseRight == 3) target_aktif_kanan = KECEPATAN_MODE_3;
+          else target_aktif_kanan = KECEPATAN_MODE_4;
+        }
+
+        if (currentPhaseLeft != prevPhaseLeft) {
+          prevPhaseLeft = currentPhaseLeft;
+          limit_tercapai_kiri = false; 
+          integral_err2 = 0; prev_error2 = 0;
+          if (currentPhaseLeft == 1) target_aktif_kiri = -KECEPATAN_MODE_1;
+          else if (currentPhaseLeft == 2) target_aktif_kiri = -KECEPATAN_MODE_2;
+          else if (currentPhaseLeft == 3) target_aktif_kiri = -KECEPATAN_MODE_3;
+          else target_aktif_kiri = -KECEPATAN_MODE_4;
+        }
+
+        if (!limit_tercapai_kanan) {
+          if ((target_aktif_kanan > 0 && posisi_aktual1 >= BATAS_ATAS_KANAN) || (target_aktif_kanan < 0 && posisi_aktual1 <= BATAS_BAWAH_KANAN)) {
+            limit_tercapai_kanan = true;
+            target_posisi_kunci_kanan = (target_aktif_kanan > 0) ? BATAS_ATAS_KANAN : BATAS_BAWAH_KANAN;
+            integral_err1 = 0; prev_error1 = 0;
+          } 
+        }
+        
+        if (!limit_tercapai_kiri) {
+          if ((target_aktif_kiri > 0 && posisi_aktual2 >= BATAS_ATAS_KIRI) || (target_aktif_kiri < 0 && posisi_aktual2 <= BATAS_BAWAH_KIRI)) {
+            limit_tercapai_kiri = true;
+            target_posisi_kunci_kiri = (target_aktif_kiri > 0) ? BATAS_ATAS_KIRI : BATAS_BAWAH_KIRI;
+            integral_err2 = 0; prev_error2 = 0;
+          } 
+        }
+
+        if (!limit_tercapai_kanan) {
+          error1 = target_aktif_kanan - v_out1;
+          integral_err1 += (error1 * dt); 
+          float torsi1 = (Kp_vel * error1) + (Ki_pos * integral_err1) + (Kd_vel * ((error1 - prev_error1) / dt));
+          prev_error1 = error1;
+          pack_cmd(MOTOR_ID_1, 0.0f, target_aktif_kanan, Kp_mit_vel, Kd_mit_vel, torsi1);
+        } else {
+          error1 = target_posisi_kunci_kanan - posisi_aktual1;
+          integral_err1 += (error1 * dt); 
+          float torsi1 = (Kp_pos * error1) + (Ki_pos * integral_err1) + (Kd_pos * ((error1 - prev_error1) / dt));
+          prev_error1 = error1;
+          pack_cmd(MOTOR_ID_1, target_posisi_kunci_kanan + offset_posisi1, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi1);
+        }
+
+        delay(1); 
+
+        if (!limit_tercapai_kiri) {
+          error2 = target_aktif_kiri - v_out2;
+          integral_err2 += (error2 * dt); 
+          float torsi2 = (Kp_vel * error2) + (Ki_vel * integral_err2) + (Kd_vel * ((error2 - prev_error2) / dt));
+          prev_error2 = error2;
+          pack_cmd(MOTOR_ID_2, 0.0f, target_aktif_kiri, Kp_mit_vel, Kd_mit_vel, torsi2);
+        } else {
+          error2 = target_posisi_kunci_kiri - posisi_aktual2;
+          integral_err2 += (error2 * dt); 
+          float torsi2 = (Kp_pos * error2) + (Ki_pos * integral_err2) + (Kd_pos * ((error2 - prev_error2) / dt));
+          prev_error2 = error2;
+          pack_cmd(MOTOR_ID_2, target_posisi_kunci_kiri + offset_posisi2, 0.0f, Kp_mit_pos, Kd_mit_pos, torsi2);
+        }
+
+        float t_csv = (millis() - start_time) / 1000.0f;
+        
+        char mode_kanan = limit_tercapai_kanan ? 'P' : 'V';
+        float vin_kanan = limit_tercapai_kanan ? 0.0f : target_aktif_kanan;
+        float pin_kanan = limit_tercapai_kanan ? target_posisi_kunci_kanan : 0.0f;
+        
+        char mode_kiri = limit_tercapai_kiri ? 'P' : 'V';
+        float vin_kiri = limit_tercapai_kiri ? 0.0f : target_aktif_kiri;
+        float pin_kiri = limit_tercapai_kiri ? target_posisi_kunci_kiri : 0.0f;
+
+        Serial.print(t_csv, 3); Serial.print(",");
+        Serial.print(vin_kanan); Serial.print(",");
+        Serial.print(v_out1); Serial.print(",");
+        Serial.print(pin_kanan); Serial.print(",");
+        Serial.print(posisi_aktual1); Serial.print(",");
+        Serial.print(mode_kanan); Serial.print(",");
+        Serial.print(t_out1); Serial.print(",");
+        Serial.print(adc_right_front); Serial.print(",");
+        Serial.print(adc_right_back); Serial.print(",");
+        Serial.print(isRightFrontPressed); Serial.print(",");
+        Serial.print(isRightBackPressed); Serial.print(",");
+        Serial.print(currentPhaseRight); Serial.print(",");
+        Serial.print("|"); Serial.print(","); 
+        Serial.print(vin_kiri); Serial.print(",");
+        Serial.print(v_out2); Serial.print(",");
+        Serial.print(pin_kiri); Serial.print(",");
+        Serial.print(posisi_aktual2); Serial.print(",");
+        Serial.print(mode_kiri); Serial.print(",");
+        Serial.print(t_out2); Serial.print(",");
+        Serial.print(adc_left_front); Serial.print(",");
+        Serial.print(adc_left_back); Serial.print(",");
+        Serial.print(isLeftFrontPressed); Serial.print(",");
+        Serial.print(isLeftBackPressed); Serial.print(",");
+        Serial.println(currentPhaseLeft); 
+      }
+    }
+  }
+}
+
+// --- FUNGSI PENDUKUNG ---
+void pack_cmd(int id, float p, float v, float kp, float kd, float t) {
+  CANMessage tx_frame;
+  tx_frame.id = id; 
+  tx_frame.len = 8; tx_frame.ext = false;
+  unsigned int p_int = float_to_uint(p, P_MIN, P_MAX, 16);
+  unsigned int v_int = float_to_uint(v, V_MIN, V_MAX, 12);
+  unsigned int kp_int = float_to_uint(kp, KP_MIN, KP_MAX, 12);
+  unsigned int kd_int = float_to_uint(kd, KD_MIN, KD_MAX, 12);
+  unsigned int t_int = float_to_uint(t, T_MIN, T_MAX, 12);
+  tx_frame.data[0] = p_int >> 8;
+  tx_frame.data[1] = p_int & 0xFF;
+  tx_frame.data[2] = v_int >> 4;
+  tx_frame.data[3] = ((v_int & 0xF) << 4) | (kp_int >> 8);
+  tx_frame.data[4] = kp_int & 0xFF;
+  tx_frame.data[5] = kd_int >> 4;
+  tx_frame.data[6] = ((kd_int & 0xF) << 4) | (t_int >> 8);
+  tx_frame.data[7] = t_int & 0xFF;
+  ACAN_ESP32::can.tryToSend(tx_frame);
+}
+
+void unpack_reply(const CANMessage &rx_frame) {
+  unsigned int p_int = (rx_frame.data[1] << 8) | rx_frame.data[2];
+  unsigned int v_int = (rx_frame.data[3] << 4) | (rx_frame.data[4] >> 4);
+  unsigned int i_int = ((rx_frame.data[4] & 0xF) << 8) | rx_frame.data[5];
+  
+  float p_temp = uint_to_float(p_int, P_MIN, P_MAX, 16);
+  float v_temp = uint_to_float(v_int, V_MIN, V_MAX, 12);
+  float t_temp = uint_to_float(i_int, -T_MAX, T_MAX, 12);
+
+  if (rx_frame.id == MOTOR_ID_1) {
+    p_out1 = p_temp; v_out1 = v_temp; t_out1 = t_temp;
+  } else if (rx_frame.id == MOTOR_ID_2) {
+    p_out2 = p_temp; v_out2 = v_temp; t_out2 = t_temp;
+  }
+}
+
+// ========== BAGIAN YANG DIPERBAIKI ==========
+
+void EnterMotorMode() {
+  CANMessage tx; tx.len = 8;
+  memset(tx.data, 0xFF, 7); tx.data[7] = 0xFC;
+  tx.id = MOTOR_ID_1; ACAN_ESP32::can.tryToSend(tx);
+  delay(5); // Kasih jeda hardware nyala
+  tx.id = MOTOR_ID_2; ACAN_ESP32::can.tryToSend(tx);
+  delay(5);
+  
+  // PAKSA LEMAS DI AWAL (Mencuci otak hardware agar tidak mengejar target lama)
+  pack_cmd(MOTOR_ID_1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  pack_cmd(MOTOR_ID_2, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+void ExitMotorMode() {
+  // PAKSA LEMAS SEBELUM MATI (Agar saat dihidupkan nanti memori terakhirnya adalah lemas)
+  pack_cmd(MOTOR_ID_1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  pack_cmd(MOTOR_ID_2, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  delay(5);
+  
+  CANMessage tx; tx.len = 8;
+  memset(tx.data, 0xFF, 7); tx.data[7] = 0xFD;
+  tx.id = MOTOR_ID_1; ACAN_ESP32::can.tryToSend(tx);
+  delay(5); 
+  tx.id = MOTOR_ID_2; ACAN_ESP32::can.tryToSend(tx);
+}
+
+// ============================================
+
+unsigned int float_to_uint(float x, float x_min, float x_max, int bits) {
+  float span = x_max - x_min;
+  float value = constrain(x, x_min, x_max);
+  if (bits == 12) return (unsigned int)((value - x_min) * 4095.0f / span);
+  else return (unsigned int)((value - x_min) * 65535.0f / span);
+}
+
+float uint_to_float(unsigned int x_int, float x_min, float x_max, int bits) {
+  float span = x_max - x_min;
+  if (bits == 12) return ((float)x_int) * span / 4095.0f + x_min;
+  else return ((float)x_int) * span / 65535.0f + x_min;
+}
