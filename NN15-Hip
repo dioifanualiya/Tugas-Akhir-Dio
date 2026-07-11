@@ -1,0 +1,221 @@
+#include <Arduino.h>
+
+// =========================================================================
+// UTILITAS NEURAL NETWORK
+// =========================================================================
+
+static inline float mapminmax_apply(float x, float xmin, float xmax) {
+    return 2.0f * (x - xmin) / (xmax - xmin) - 1.0f;
+}
+
+static inline float mapminmax_reverse(float y, float xmin, float xmax) {
+    return (y + 1.0f) * (xmax - xmin) / 2.0f + xmin;
+}
+
+static inline float tansig(float n) {
+    return tanhf(n);
+}
+
+// =========================================================================
+// FUNGSI ANN FORWARD (CLEAN & FAST)
+// =========================================================================
+static float ann_forward(
+    float in0, float in1,
+    const float xmin_in[2], const float xmax_in[2],
+    const float IW[15][2], const float b1[15],
+    const float LW[15],    float b2,
+    float xmin_out,        float xmax_out)
+{
+    // 1. Map Input Min-Max
+    float p0 = mapminmax_apply(in0, xmin_in[0], xmax_in[0]);
+    float p1 = mapminmax_apply(in1, xmin_in[1], xmax_in[1]);
+
+    // 2. Hidden Layer Calculation
+    float a1[15];
+    for (int i = 0; i < 15; i++) {
+        float net = IW[i][0] * p0 + IW[i][1] * p1 + b1[i];
+        a1[i] = tansig(net);
+    }
+
+    // 3. Output Layer Calculation
+    float a2 = b2;
+    for (int i = 0; i < 15; i++) {
+        a2 += LW[i] * a1[i];
+    }
+
+    // 4. Reverse Map to Real Value (Degree) lalu langsung dikonversi ke Radian
+    float final_out_deg = mapminmax_reverse(a2, xmin_out, xmax_out);
+    return final_out_deg * (PI / 180.0f); 
+}
+
+// =========================================================================
+// FUNGSI ANN PER FASE (DATA HIP - H)
+// =========================================================================
+
+// ─── H1 (Phase 1) ────────────────────────────────────────────
+float runANN_H1(float bmi, float input2) {
+    static const float xmin_in[2]  = {16.920400000000000773070496507f,1.08812088799999995281098108535f};
+    static const float xmax_in[2]  = {41.1732000000000013528733688872f, 4.82325451899999979588073983905f};
+    static const float xmin_out    = -130.189999999999997726263245568f;
+    static const float xmax_out    = -0.282727273000000001168530161522f;
+    
+    static const float IW[15][2] = {
+        {  3.0262f,  12.1798f }, { -11.5633f, -1.0039f }, {  1.5575f,  9.0483f },
+        { -1.5250f, -3.0341f }, { -0.7557f,  8.5019f }, {  2.0387f,  6.8048f },
+        {  2.3701f,  5.8074f }, {  6.1998f, -4.3762f }, {  3.3990f,  2.4678f },
+        { 12.7275f, -7.1204f }, { -18.9304f, 2.3907f }, { -1.2017f, -6.5934f },
+        { -8.3848f,  2.2289f }, {  2.0078f,  1.9337f }, {  8.1791f,  4.2479f }
+    };
+    static const float b1[15] = {
+        -2.6199f,  8.8571f, -3.7648f, -2.2073f,  3.2019f,
+         0.0244f, -0.3633f, -8.1795f, -3.0189f, -1.5612f,
+        -5.5796f, -3.6299f, -7.9305f,  2.0778f,  7.8440f
+    };
+    static const float LW[15] = {
+        -0.6546f,  1.6802f, -0.6393f,  2.8938f, -0.3927f,
+        -1.3769f,  1.8788f,  1.4431f,  2.2508f, -0.2579f,
+         0.4372f, -0.6689f,  0.7056f,  4.1810f, -0.8288f
+    };
+    static const float b2 = 1.7772f;
+    
+    return ann_forward(bmi, input2, xmin_in, xmax_in, IW, b1, LW, b2, xmin_out, xmax_out);
+}
+
+// ─── H2 (Phase 2) ────────────────────────────────────────────
+float runANN_H2(float bmi, float input2) {
+    static const float xmin_in[2]  = {16.920400000000000773070496507f,1.08812088799999995281098108535f};
+    static const float xmax_in[2]  = {41.1732000000000013528733688872f, 4.82325451899999979588073983905f};
+    static const float xmin_out    = -118.890810799999997016129782423f;
+    static const float xmax_out    = -7.56984507000000039766973713995f;
+    
+    static const float IW[15][2] = {
+        {  4.5614f,  0.7729f }, { -6.0274f, -4.3145f }, {  2.8932f, -1.4147f },
+        {  3.2483f,  5.0742f }, { -6.3196f,  3.1089f }, {  1.7093f, -3.9578f },
+        {  8.2408f, -3.2911f }, { -2.1478f,  0.8245f }, {  1.1824f,  5.5296f },
+        {  8.0553f, -4.1084f }, {  5.3402f, -7.0221f }, { -6.4463f,  3.0817f },
+        {  7.9553f, -4.7905f }, { -6.3198f, -7.4189f }, {  0.7581f,  2.0873f }
+    };
+    static const float b1[15] = {
+        -4.0057f,  5.0703f, -5.8874f, -1.9135f, -4.4774f,
+        -2.6565f, -0.7552f, -1.7447f,  0.8686f,  7.5924f,
+         0.6139f, -2.2430f,  7.5129f, -5.9649f,  0.0008f
+    };
+    static const float LW[15] = {
+         0.3302f,  0.3282f, -0.5196f,  0.2940f, -0.6123f,
+         0.0957f,  0.1057f,  1.8969f,  0.1889f,  1.1692f,
+        -0.0954f, -0.5655f, -0.6096f,  0.0642f, -0.6300f
+    };
+    static const float b2 = 0.1422f;
+    
+    return ann_forward(bmi, input2, xmin_in, xmax_in, IW, b1, LW, b2, xmin_out, xmax_out);
+}
+
+// ─── H3 (Phase 3) ────────────────────────────────────────────
+float runANN_H3(float bmi, float input2) {
+    static const float xmin_in[2]  = {16.920400000000000773070496507f,1.08812088799999995281098108535f};
+    static const float xmax_in[2]  = {41.1732000000000013528733688872f, 4.82325451899999979588073983905f};
+    static const float xmin_out    = -67.819999999999993178789736703f;
+    static const float xmax_out    = 107.568500000000000227373675443f;
+    
+    static const float IW[15][2] = {
+        {  4.6875f, -3.3824f }, {  4.7503f,  3.0117f }, { -2.0871f,  4.4995f },
+        { -3.2715f, -3.8081f }, {  1.7980f,  5.3436f }, {  4.5465f,  3.4308f },
+        {  6.3933f,  0.2038f }, { -3.5776f, -3.6493f }, {  6.1724f,  0.5772f },
+        { -3.1216f,  4.3773f }, { -2.8264f,  4.3904f }, { -3.6887f,  4.0635f },
+        { -4.2737f, -0.4159f }, { -2.7203f, -5.7147f }, { -1.4234f,  5.1363f }
+    };
+    static const float b1[15] = {
+        -4.9558f, -4.3455f,  4.2770f,  3.5669f, -1.5526f,
+        -0.4419f, -0.0851f, -0.2169f,  0.9878f, -1.9929f,
+        -3.1004f, -2.7589f, -3.7470f, -4.1915f, -5.5539f
+    };
+    static const float LW[15] = {
+         0.3019f, -0.1835f,  0.1266f, -0.6035f, -0.4767f,
+        -0.4384f,  0.5284f, -0.2694f, -0.5463f, -0.2338f,
+         0.4157f, -0.3633f,  0.1993f, -0.2353f,  0.2801f
+    };
+    static const float b2 = 0.3986f;
+    
+    return ann_forward(bmi, input2, xmin_in, xmax_in, IW, b1, LW, b2, xmin_out, xmax_out);
+}
+
+// ─── H4 (Phase 4) ────────────────────────────────────────────
+float runANN_H4(float bmi, float input2) {
+    static const float xmin_in[2]  = {16.920400000000000773070496507f,1.08812088799999995281098108535f};
+    static const float xmax_in[2]  = {41.1732000000000013528733688872f, 4.49281431999999991688810041524f};
+    static const float xmin_out    = 19.7038775500000014062607078813f;
+    static const float xmax_out    = 106.759555599999998776183929294f;
+    
+    static const float IW[15][2] = {
+        { -5.0046f, -4.3540f }, {  3.4049f, -3.7315f }, {  4.0196f, -1.0653f },
+        {  4.4730f,  0.4554f }, { -2.7869f, -3.5663f }, { -4.7353f,  0.5201f },
+        { -0.7669f,  5.4023f }, { -4.2492f, -4.4722f }, { -2.6527f,  2.7687f },
+        { -4.7275f, -1.5239f }, { -6.2801f, -0.1602f }, { -5.7584f,  3.5454f },
+        {  1.9893f, -3.8295f }, {  0.2291f,  5.2089f }, {  2.0143f,  3.6397f }
+    };
+    static const float b1[15] = {
+         5.0821f, -5.1019f, -3.8727f, -3.2502f,  3.0967f,
+         2.6792f, -0.2633f, -0.1809f, -2.5281f, -3.3569f,
+        -3.4792f, -1.9771f,  6.0942f,  4.6619f,  6.5022f
+    };
+    static const float LW[15] = {
+        -0.3323f,  0.1730f, -1.0380f,  0.7553f,  0.3404f,
+         0.3732f, -0.0220f, -0.2973f,  0.1480f, -0.3476f,
+         0.2826f,  0.0521f,  1.3007f,  0.0524f, -1.0776f
+    };
+    static const float b2 = -0.6981f;
+    
+    return ann_forward(bmi, input2, xmin_in, xmax_in, IW, b1, LW, b2, xmin_out, xmax_out);
+}
+
+// =========================================================================
+// INPUT HANDLER & MAIN LOOP
+// =========================================================================
+
+float testBMI = 0;
+float testSpeed = 0;
+int inputState = 0; // 0 = Tunggu Input BMI, 1 = Tunggu Input Kecepatan
+
+void setup() {
+    Serial.begin(115200);
+    while (!Serial) {;} // Tunggu serial siap
+    
+    Serial.println("\n[SISTEM ANN AKTIF] Masukkan nilai BMI:");
+}
+
+void loop() {
+    if (Serial.available() > 0) {
+        float inputVal = Serial.parseFloat();
+        
+        while(Serial.available() > 0) {
+            Serial.read(); // Bersihkan buffer
+        }
+
+        if (inputVal > 0) { 
+            if (inputState == 0) {
+                testBMI = inputVal;
+                Serial.println("-> Masukkan nilai Walking Speed (km/jam):");
+                inputState = 1;
+            } 
+            else if (inputState == 1) {
+                testSpeed = inputVal;
+
+                // Langsung menghasilkan kecepatan sudut (rad/s)
+                float h1_out_rad = runANN_H1(testBMI, testSpeed);
+                float h2_out_rad = runANN_H2(testBMI, testSpeed);
+                float h3_out_rad = runANN_H3(testBMI, testSpeed);
+                float h4_out_rad = runANN_H4(testBMI, testSpeed);
+
+                Serial.println("\n--- HASIL (rad/s) ---");
+                Serial.print("H1: "); Serial.println(h1_out_rad, 4);
+                Serial.print("H2: "); Serial.println(h2_out_rad, 4);
+                Serial.print("H3: "); Serial.println(h3_out_rad, 4);
+                Serial.print("H4: "); Serial.println(h4_out_rad, 4);
+                Serial.println("---------------------");
+
+                Serial.println("\n[TEST BARU] Masukkan nilai BMI:");
+                inputState = 0;
+            }
+        }
+    }
+}
